@@ -14,7 +14,7 @@ import hashlib
 import re
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from spotlights_engine.prep_evolve.errors import (
     RepoResolutionError,
@@ -113,6 +113,49 @@ def _container_tokens(symbol: str) -> list[str]:
     return [p for p in parts[:-1] if _IDENTIFIER.fullmatch(p)]
 
 
+# The leading dotted name of one "/"-separated sub-symbol.
+_LEADING_DOTTED = re.compile(r"(\s*)([A-Za-z_][A-Za-z0-9_.]*)")
+
+
+def _module_path(rel_file: str) -> list[str]:
+    """Dotted module path components of a repo-relative Python file.
+
+    `toyserve/cache.py` -> ["toyserve", "cache"]; a package's `__init__.py`
+    is the package itself. The project's source root is not known here, so
+    callers match any trailing run of these components (`src/pkg/mod.py` is
+    `pkg.mod` under source root `src`).
+    """
+    parts = list(PurePosixPath(rel_file).with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+    return parts
+
+
+def _strip_module_path(symbol: str, module: list[str]) -> str:
+    """Drop the file's own module path from each "/"-separated sub-symbol.
+
+    Discovery asks for a "fully-qualified" symbol, so it may record
+    "toyserve.cache.LRUCache.get / LRUCache.put". A module's file rarely names
+    its own package, so those leading components must not be required as
+    containers. Only a prefix equal to a trailing run of the file's module
+    path is dropped, and at least one component is always kept; any other
+    prefix still counts as a container.
+    """
+
+    def strip(sub: str) -> str:
+        match = _LEADING_DOTTED.match(sub)
+        if not match:
+            return sub
+        lead, dotted = match.groups()
+        comps = dotted.split(".")
+        for k in range(min(len(module), len(comps) - 1), 0, -1):
+            if comps[:k] == module[-k:]:
+                return lead + ".".join(comps[k:]) + sub[match.end() :]
+        return sub
+
+    return "/".join(strip(sub) for sub in symbol.split("/"))
+
+
 def _python_symbol_contains_range(
     source: str, symbol: str, start: int, end: int, kind: str
 ) -> bool:
@@ -204,14 +247,16 @@ def validate_candidate_target(
     #     `_SYMBOL_WINDOW` lines of the recorded range, so we don't wrap an
     #     EVOLVE-BLOCK around the wrong code;
     #  2. the containers of the leading qualified name (the class in
-    #     `Class.method`) must appear somewhere in the file — a container may
-    #     legitimately sit far above the range, but one that is gone entirely
-    #     means the file no longer holds the recorded symbol.
+    #     `Class.method`, after dropping the file's own module path) must
+    #     appear somewhere in the file — a container may legitimately sit far
+    #     above the range, but one that is gone entirely means the file no
+    #     longer holds the recorded symbol.
     win_start = max(0, start - 1 - _SYMBOL_WINDOW)
     win_end = min(n, end + _SYMBOL_WINDOW)
     window_text = "\n".join(lines[win_start:win_end])
     file_text = "\n".join(lines)
     problems: list[str] = []
+    symbol = _strip_module_path(span.symbol or "", _module_path(cand_file))
     if span.symbol:
         evidence = _evidence_tokens(span.symbol)
         if evidence and not any(_found(t, window_text) for t in evidence):
@@ -219,14 +264,14 @@ def validate_candidate_target(
                 f"no component of the symbol ({', '.join(evidence)}) appears "
                 f"within {_SYMBOL_WINDOW} lines of the range"
             )
-        missing = [c for c in _container_tokens(span.symbol) if not _found(c, file_text)]
+        missing = [c for c in _container_tokens(symbol) if not _found(c, file_text)]
         if missing:
             problems.append(
                 f"container component(s) {', '.join(missing)} no longer "
                 f"appear anywhere in the file"
             )
     structural_match = resolved.suffix == ".py" and _python_symbol_contains_range(
-        file_text, span.symbol or "", start, end, span.kind
+        file_text, symbol, start, end, span.kind
     )
     if problems and not structural_match:
         raise StalenessError(

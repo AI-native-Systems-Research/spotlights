@@ -310,3 +310,90 @@ def test_git_revision_non_repo(tmp_path: Path) -> None:
     rev = capture_revision(repo, "t")
     assert rev.git_commit is None
     assert rev.dirty is None
+
+
+# Discovery asks for a "fully-qualified" symbol, so it may record the module
+# path too ("pkg.mod.LRUCache.get"). A module's own file rarely names its
+# package (relative imports), so the module components must not be required
+# as containers.
+_MODULE_SOURCE = [
+    "from .util import helper",  # line 1: relative import, no "pkg" anywhere
+    "",
+    "class LRUCache:",  # line 3
+    "    def get(self, key):",  # line 4: range start
+    "        return helper(key)",
+    "    def put(self, key, value):",
+    "        return None",  # line 7: range end
+    "",
+    "def evict(cache):",  # line 9
+    "    return cache",  # line 10
+]
+
+
+def _module_candidate(
+    tmp_path: Path, rel_file: str, symbol: str, start: int, end: int, kind: str
+):
+    repo = fx.make_repo(tmp_path)
+    target = repo / rel_file
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n".join(_MODULE_SOURCE) + "\n", encoding="utf-8")
+    cand = _candidate(tmp_path)
+    cand.locations[0].file = rel_file
+    span = cand.locations[0].spans[0]
+    span.symbol, span.line_start, span.line_end, span.kind = symbol, start, end, kind
+    return repo, cand
+
+
+@pytest.mark.parametrize(
+    ("symbol", "start", "end", "kind"),
+    [
+        ("pkg.mod.LRUCache.get", 4, 5, "method"),  # module-qualified method
+        ("pkg.mod.evict", 9, 10, "function"),  # module-qualified function
+        ("mod.LRUCache.get", 4, 5, "method"),  # module-relative prefix
+        ("LRUCache.get", 4, 5, "method"),  # class-qualified
+        ("evict", 9, 10, "function"),  # bare
+        ("pkg.mod.LRUCache.get / LRUCache.put", 4, 7, "method"),  # a / b form
+        ("pkg.mod.LRUCache.get / pkg.mod.LRUCache.put", 4, 7, "method"),
+        ("pkg.mod.LRUCache.get/put", 4, 7, "region"),
+    ],
+)
+def test_module_qualified_symbol_validates(
+    tmp_path: Path, symbol: str, start: int, end: int, kind: str
+) -> None:
+    repo, cand = _module_candidate(tmp_path, "pkg/mod.py", symbol, start, end, kind)
+    assert validate_candidate_target(repo, cand).line_start == start
+
+
+def test_module_qualified_symbol_src_layout(tmp_path: Path) -> None:
+    """`src/pkg/mod.py` is the module `pkg.mod` (source root `src`)."""
+    repo, cand = _module_candidate(
+        tmp_path, "src/pkg/mod.py", "pkg.mod.LRUCache.get", 4, 5, "method"
+    )
+    assert validate_candidate_target(repo, cand).line_start == 4
+
+
+def test_package_init_module_qualified(tmp_path: Path) -> None:
+    """`pkg/__init__.py` is the module `pkg`."""
+    repo, cand = _module_candidate(
+        tmp_path, "pkg/__init__.py", "pkg.LRUCache.get", 4, 5, "method"
+    )
+    assert validate_candidate_target(repo, cand).line_start == 4
+
+
+@pytest.mark.parametrize("symbol", ["Gone.get", "pkg.mod.Gone.get", "pkg.mod.Gone.get / Gone.put"])
+def test_module_qualified_removed_class_still_stale(tmp_path: Path, symbol: str) -> None:
+    """Stripping the module path must not hide a class that is gone from the file."""
+    repo, cand = _module_candidate(tmp_path, "pkg/mod.py", symbol, 4, 7, "method")
+    with pytest.raises(StalenessError) as exc:
+        validate_candidate_target(repo, cand)
+    assert "Gone" in str(exc.value)
+
+
+@pytest.mark.parametrize("symbol", ["other.mod.LRUCache.get", "pkg.other.LRUCache.get"])
+def test_prefix_not_matching_module_path_is_container(tmp_path: Path, symbol: str) -> None:
+    """Only the file's own module path is dropped; any other prefix stays a
+    container that must appear in the file."""
+    repo, cand = _module_candidate(tmp_path, "pkg/mod.py", symbol, 4, 5, "method")
+    with pytest.raises(StalenessError) as exc:
+        validate_candidate_target(repo, cand)
+    assert "other" in str(exc.value)
