@@ -131,15 +131,37 @@ def _module_path(rel_file: str) -> list[str]:
     return parts
 
 
-def _strip_module_path(symbol: str, module: list[str]) -> str:
+def _top_level_names(source: str) -> set[str]:
+    """Names a module defines at top level (defs, classes, assignments)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names.update(t.id for t in targets if isinstance(t, ast.Name))
+    return names
+
+
+def _strip_module_path(
+    symbol: str, module: list[str], top_level: set[str], *, keep: int = 1
+) -> str:
     """Drop the file's own module path from each "/"-separated sub-symbol.
 
     Discovery asks for a "fully-qualified" symbol, so it may record
     "toyserve.cache.LRUCache.get / LRUCache.put". A module's file rarely names
     its own package, so those leading components must not be required as
     containers. Only a prefix equal to a trailing run of the file's module
-    path is dropped, and at least one component is always kept; any other
-    prefix still counts as a container.
+    path is dropped, and only when what follows it names something the module
+    defines at top level (`top_level`). That keeps a class named like its file
+    (`LRUCache.get` in `LRUCache.py`) as a container: if the class is gone,
+    the symbol stays unstripped and the gate fails closed. At least `keep`
+    components are always kept (2 for a method, which needs its class). Any
+    other prefix still counts as a container.
     """
 
     def strip(sub: str) -> str:
@@ -148,8 +170,8 @@ def _strip_module_path(symbol: str, module: list[str]) -> str:
             return sub
         lead, dotted = match.groups()
         comps = dotted.split(".")
-        for k in range(min(len(module), len(comps) - 1), 0, -1):
-            if comps[:k] == module[-k:]:
+        for k in range(min(len(module), len(comps) - keep), 0, -1):
+            if comps[:k] == module[-k:] and comps[k] in top_level:
                 return lead + ".".join(comps[k:]) + sub[match.end() :]
         return sub
 
@@ -256,7 +278,14 @@ def validate_candidate_target(
     window_text = "\n".join(lines[win_start:win_end])
     file_text = "\n".join(lines)
     problems: list[str] = []
-    symbol = _strip_module_path(span.symbol or "", _module_path(cand_file))
+    symbol = span.symbol or ""
+    if resolved.suffix == ".py":
+        symbol = _strip_module_path(
+            symbol,
+            _module_path(cand_file),
+            _top_level_names(file_text),
+            keep=2 if span.kind == "method" else 1,
+        )
     if span.symbol:
         evidence = _evidence_tokens(span.symbol)
         if evidence and not any(_found(t, window_text) for t in evidence):

@@ -397,3 +397,55 @@ def test_prefix_not_matching_module_path_is_container(tmp_path: Path, symbol: st
     with pytest.raises(StalenessError) as exc:
         validate_candidate_target(repo, cand)
     assert "other" in str(exc.value)
+
+
+# Codex r1 regression: a class named like its file (`pkg/LRUCache.py`). The
+# module-path strip must not remove the class qualifier a method needs.
+_COLLISION_SYMBOLS = ["LRUCache.get", "pkg.LRUCache.LRUCache.get", "LRUCache.LRUCache.get"]
+
+
+def _collision_candidate(tmp_path: Path, class_name: str, symbol: str):
+    repo = fx.make_repo(tmp_path)
+    target = repo / "pkg/LRUCache.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        f"class {class_name}:\n    def get(self, key):\n        return key\n", encoding="utf-8"
+    )
+    cand = _candidate(tmp_path)
+    cand.locations[0].file = "pkg/LRUCache.py"
+    span = cand.locations[0].spans[0]
+    span.symbol, span.line_start, span.line_end, span.kind = symbol, 2, 3, "method"
+    return repo, cand
+
+
+@pytest.mark.parametrize("symbol", _COLLISION_SYMBOLS)
+def test_class_named_like_file_present_validates(tmp_path: Path, symbol: str) -> None:
+    repo, cand = _collision_candidate(tmp_path, "LRUCache", symbol)
+    assert validate_candidate_target(repo, cand).line_start == 2
+
+
+@pytest.mark.parametrize("symbol", _COLLISION_SYMBOLS)
+def test_class_named_like_file_removed_still_stale(tmp_path: Path, symbol: str) -> None:
+    """`LRUCache` is both the file stem and the method's class: with the class
+    gone, the strip must not turn `LRUCache.get` into a bare `get`."""
+    repo, cand = _collision_candidate(tmp_path, "Other", symbol)
+    with pytest.raises(StalenessError) as exc:
+        validate_candidate_target(repo, cand)
+    assert "LRUCache" in str(exc.value)
+
+
+@pytest.mark.parametrize(("kind", "fresh"), [("function", True), ("method", False)])
+def test_file_stem_prefix_on_module_function(tmp_path: Path, kind: str, fresh: bool) -> None:
+    """`LRUCache.get` in `pkg/LRUCache.py` that defines only a top-level `get`
+    reads as module `LRUCache`, function `get`. A `method` needs its class, so
+    for that kind the strip is refused and the gate fails closed."""
+    repo, cand = _collision_candidate(tmp_path, "Other", "LRUCache.get")
+    (repo / "pkg/LRUCache.py").write_text(
+        "# module\ndef get(key):\n    return key\n", encoding="utf-8"
+    )
+    cand.locations[0].spans[0].kind = kind
+    if fresh:
+        assert validate_candidate_target(repo, cand).line_start == 2
+    else:
+        with pytest.raises(StalenessError):
+            validate_candidate_target(repo, cand)
