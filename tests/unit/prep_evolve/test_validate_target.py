@@ -310,3 +310,142 @@ def test_git_revision_non_repo(tmp_path: Path) -> None:
     rev = capture_revision(repo, "t")
     assert rev.git_commit is None
     assert rev.dirty is None
+
+
+# Discovery asks for a "fully-qualified" symbol, so it may record the module
+# path too ("pkg.mod.LRUCache.get"). A module's own file rarely names its
+# package (relative imports), so the module components must not be required
+# as containers.
+_MODULE_SOURCE = [
+    "from .util import helper",  # line 1: relative import, no "pkg" anywhere
+    "",
+    "class LRUCache:",  # line 3
+    "    def get(self, key):",  # line 4: range start
+    "        return helper(key)",
+    "    def put(self, key, value):",
+    "        return None",  # line 7: range end
+    "",
+    "def evict(cache):",  # line 9
+    "    return cache",  # line 10
+]
+
+
+def _module_candidate(
+    tmp_path: Path, rel_file: str, symbol: str, start: int, end: int, kind: str
+):
+    repo = fx.make_repo(tmp_path)
+    target = repo / rel_file
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n".join(_MODULE_SOURCE) + "\n", encoding="utf-8")
+    cand = _candidate(tmp_path)
+    cand.locations[0].file = rel_file
+    span = cand.locations[0].spans[0]
+    span.symbol, span.line_start, span.line_end, span.kind = symbol, start, end, kind
+    return repo, cand
+
+
+@pytest.mark.parametrize(
+    ("symbol", "start", "end", "kind"),
+    [
+        ("pkg.mod.LRUCache.get", 4, 5, "method"),  # module-qualified method
+        ("pkg.mod.evict", 9, 10, "function"),  # module-qualified function
+        ("mod.LRUCache.get", 4, 5, "method"),  # module-relative prefix
+        ("LRUCache.get", 4, 5, "method"),  # class-qualified
+        ("evict", 9, 10, "function"),  # bare
+        ("pkg.mod.LRUCache.get / LRUCache.put", 4, 7, "method"),  # a / b form
+        ("pkg.mod.LRUCache.get / pkg.mod.LRUCache.put", 4, 7, "method"),
+        ("pkg.mod.LRUCache.get/put", 4, 7, "region"),
+    ],
+)
+def test_module_qualified_symbol_validates(
+    tmp_path: Path, symbol: str, start: int, end: int, kind: str
+) -> None:
+    repo, cand = _module_candidate(tmp_path, "pkg/mod.py", symbol, start, end, kind)
+    assert validate_candidate_target(repo, cand).line_start == start
+
+
+def test_module_qualified_symbol_src_layout(tmp_path: Path) -> None:
+    """`src/pkg/mod.py` is the module `pkg.mod` (source root `src`)."""
+    repo, cand = _module_candidate(
+        tmp_path, "src/pkg/mod.py", "pkg.mod.LRUCache.get", 4, 5, "method"
+    )
+    assert validate_candidate_target(repo, cand).line_start == 4
+
+
+def test_package_init_module_qualified(tmp_path: Path) -> None:
+    """`pkg/__init__.py` is the module `pkg`."""
+    repo, cand = _module_candidate(
+        tmp_path, "pkg/__init__.py", "pkg.LRUCache.get", 4, 5, "method"
+    )
+    assert validate_candidate_target(repo, cand).line_start == 4
+
+
+@pytest.mark.parametrize("symbol", ["Gone.get", "pkg.mod.Gone.get", "pkg.mod.Gone.get / Gone.put"])
+def test_module_qualified_removed_class_still_stale(tmp_path: Path, symbol: str) -> None:
+    """Stripping the module path must not hide a class that is gone from the file."""
+    repo, cand = _module_candidate(tmp_path, "pkg/mod.py", symbol, 4, 7, "method")
+    with pytest.raises(StalenessError) as exc:
+        validate_candidate_target(repo, cand)
+    assert "Gone" in str(exc.value)
+
+
+@pytest.mark.parametrize("symbol", ["other.mod.LRUCache.get", "pkg.other.LRUCache.get"])
+def test_prefix_not_matching_module_path_is_container(tmp_path: Path, symbol: str) -> None:
+    """Only the file's own module path is dropped; any other prefix stays a
+    container that must appear in the file."""
+    repo, cand = _module_candidate(tmp_path, "pkg/mod.py", symbol, 4, 5, "method")
+    with pytest.raises(StalenessError) as exc:
+        validate_candidate_target(repo, cand)
+    assert "other" in str(exc.value)
+
+
+# Codex r1 regression: a class named like its file (`pkg/LRUCache.py`). The
+# module-path strip must not remove the class qualifier a method needs.
+_COLLISION_SYMBOLS = ["LRUCache.get", "pkg.LRUCache.LRUCache.get", "LRUCache.LRUCache.get"]
+
+
+def _collision_candidate(tmp_path: Path, class_name: str, symbol: str):
+    repo = fx.make_repo(tmp_path)
+    target = repo / "pkg/LRUCache.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        f"class {class_name}:\n    def get(self, key):\n        return key\n", encoding="utf-8"
+    )
+    cand = _candidate(tmp_path)
+    cand.locations[0].file = "pkg/LRUCache.py"
+    span = cand.locations[0].spans[0]
+    span.symbol, span.line_start, span.line_end, span.kind = symbol, 2, 3, "method"
+    return repo, cand
+
+
+@pytest.mark.parametrize("symbol", _COLLISION_SYMBOLS)
+def test_class_named_like_file_present_validates(tmp_path: Path, symbol: str) -> None:
+    repo, cand = _collision_candidate(tmp_path, "LRUCache", symbol)
+    assert validate_candidate_target(repo, cand).line_start == 2
+
+
+@pytest.mark.parametrize("symbol", _COLLISION_SYMBOLS)
+def test_class_named_like_file_removed_still_stale(tmp_path: Path, symbol: str) -> None:
+    """`LRUCache` is both the file stem and the method's class: with the class
+    gone, the strip must not turn `LRUCache.get` into a bare `get`."""
+    repo, cand = _collision_candidate(tmp_path, "Other", symbol)
+    with pytest.raises(StalenessError) as exc:
+        validate_candidate_target(repo, cand)
+    assert "LRUCache" in str(exc.value)
+
+
+@pytest.mark.parametrize(("kind", "fresh"), [("function", True), ("method", False)])
+def test_file_stem_prefix_on_module_function(tmp_path: Path, kind: str, fresh: bool) -> None:
+    """`LRUCache.get` in `pkg/LRUCache.py` that defines only a top-level `get`
+    reads as module `LRUCache`, function `get`. A `method` needs its class, so
+    for that kind the strip is refused and the gate fails closed."""
+    repo, cand = _collision_candidate(tmp_path, "Other", "LRUCache.get")
+    (repo / "pkg/LRUCache.py").write_text(
+        "# module\ndef get(key):\n    return key\n", encoding="utf-8"
+    )
+    cand.locations[0].spans[0].kind = kind
+    if fresh:
+        assert validate_candidate_target(repo, cand).line_start == 2
+    else:
+        with pytest.raises(StalenessError):
+            validate_candidate_target(repo, cand)
