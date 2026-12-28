@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.3
+
+- **Version metadata:** `pyproject.toml` and `spotlights_engine.__version__` now report the release version. v0.1.1 and v0.1.2 were tagged without a version bump and still report `0.1.0`.
+
+## v0.1.2
+
+- **apply / prep-evolve: module-qualified symbols no longer refused as stale** (#115). The staleness gate drops a prefix equal to the file's own dotted module path, only when the next component names something the module defines at top level; a class named like its file keeps its container, so ambiguous cases still fail closed.
+
+## v0.1.1
+
+- **`report`** renders a finished run directory into one self-contained `experiment.html` (inlined CSS/JS, every chart paired with a table view), folding in the ranking, evolve and apply artifacts when they exist.
+
 ## v0 — first release (v0.1.0)
 
 The first end-to-end version: point it at a repo and a goal, get a ranked, browsable map of the few places worth optimizing, each with evidence-backed proposals.
