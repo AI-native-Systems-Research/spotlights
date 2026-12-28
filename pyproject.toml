@@ -1,6 +1,6 @@
 [project]
 name = "spotlights-engine"
-version = "0.1.0"
+version = "0.1.3"
 description = "Propose high-leverage, evidence-backed code changes for a target repo."
 readme = "README.md"
 license = { file = "LICENSE" }
